@@ -4,8 +4,6 @@
 
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-A jeopardy CTF agent built on a queue: each challenge is leased, run in a sandbox, and settled by an oracle, not a regex.
-
 The failure modes I designed against are operational, not intellectual — resubmitting a value the platform already rejected, printing a flag into a transcript, burning an hour on one challenge while cheaper points decayed in the ranking. Most of the repository is therefore bookkeeping. The prompts are four markdown files; the queue, the ledger and the oracle are Python with tests.
 
 **Measured:** 21 test functions pass, and four offline fixtures solve 4/4 with the mock provider — no key, no Docker, no network.
