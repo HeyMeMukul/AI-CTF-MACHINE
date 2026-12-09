@@ -1,133 +1,175 @@
 # AI-CTF-MACHINE
 
-Two ways to solve a jeopardy CTF with a model: an interactive Lead/Worker copilot that runs inside OpenCode, and an autonomous daemon that polls CTFd, solves each challenge in a Docker sandbox, and submits only what the platform's oracle accepts.
+> A jeopardy CTF run as a job queue. Leased challenges, a container per attempt, a submit ledger, and an oracle that decides instead of the model. MIT licensed.
 
-I wrote it because the hard part of a CTF agent is not the prompt. It is the queue, the sandbox, the submit ledger and the oracle — the four places an agent burns a real event: resubmitting a rejected flag, printing a flag into a transcript, or hanging on one challenge for an hour. Both modes live in the same tree and obey the same evidence rules; they differ in who holds the loop.
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-## The two modes
+A jeopardy CTF agent built on a queue: each challenge is leased, run in a sandbox, and settled by an oracle, not a regex.
 
-| | Interactive | Autonomous |
+The failure modes I designed against are operational, not intellectual — resubmitting a value the platform already rejected, printing a flag into a transcript, burning an hour on one challenge while cheaper points decayed in the ranking. Most of the repository is therefore bookkeeping. The prompts are four markdown files; the queue, the ledger and the oracle are Python with tests.
+
+**Measured:** 21 test functions pass, and four offline fixtures solve 4/4 with the mock provider — no key, no Docker, no network.
+
+```text
+$ python3 -m engine daemon --platform local --tasks-dir eval/tasks \
+    --provider mock --sandbox local --workers 4 --once
+...
+[sync] 4 new task(s)
+[lease] xor (crypto, 200 pts)
+[lease] strings (rev, 200 pts)
+[lease] caesar (crypto, 150 pts)
+[lease] base64 (misc, 100 pts)
+[done] {'states': {'solved': 4}, 'outcomes': 4, 'solved': 4, 'seconds': 0.2}
+```
+
+The leases come out in point order because every fixture starts with the same prior and the score is `points × prior / cost`. That is the scheduler working before a model is called. The demo uses `LocalEnv`, because the fixtures are trusted; anything synced from a platform goes through `DockerEnv`.
+
+## The loop
+
+One process, one SQLite file, one thread pool: sync, lease, solve, submit, record, lease again. `scheduler.py` owns the queue, `daemon.py` the pool, `solver.py` the turn loop, `tools.py` the submit gate, `adapters/ctfd.py` the oracle.
+
+```text
+  GET /api/v1/challenges
+    |
+    v
+  CTFdAdapter.sync() --> Store.enqueue() --> tasks(state='queued')
+    |
+    v
+  Store.lease(lease_seconds=1800)
+    rank every queued row by _ev(row, now); p_solve() reads outcomes
+    |
+    v
+  Daemon._run_task(task) --> build_env(live=True) --> DockerEnv.start()
+    docker run: --cap-drop ALL, no-new-privileges, 2 cpu, 2g, 256 pids
+    |
+    v
+  Solver.run() --> Toolbox.call() --> docker exec -i ctf-1a2b3c4d5e bash -lc
+    one tool per turn; trace.jsonl records every call and every verdict
+    |
+    v
+  Toolbox._submit() --> SubmitLedger(max_submits=5, tried set)
+    |
+    v
+  CTFdOracle.check() --> POST /api/v1/challenges/attempt
+    |
+    +--> accepted --> attempt ends solved --> flags/<task>.txt (0600)
+    |
+    +--> rejected --> value added to the ledger, attempt continues
+    |
+    +--> unknown  --> traced, attempt continues, not a rejection
+    |
+    v
+  Solver.run() returns --> Store.complete(state) --> outcomes(solved=0|1)
+    |
+    v
+  next Store.lease(): p_solve() re-reads outcomes, _ev() re-ranks all rows
+    |
+    +--> tasks(state='queued') --> next challenge
+```
+
+Expired lease: `Store.requeue_expired()` puts the row back to `queued`, or to `blocked` at `max_attempts` (3). A killed worker does not lose a task; the row stays leased until the reaper returns it.
+
+I keep those four stages separate because each is a way an agent loses points in a live event: a queue that forgets, a sandbox that leaks, a ledger that double-spends the platform's submission budget, an oracle whose refusal is read as "try again". `test_leases_highest_ev_and_records_outcome` and `test_shared_ledger_allows_a_second_attempt` are the two I would keep.
+
+## What a lease is worth
+
+`engine/scheduler.py` — `Store._ev()`, the score `Store.lease()` sorts on:
+
+```python
+    def _ev(self, row: sqlite3.Row, now: float) -> float:
+        task = Task.from_dict(json.loads(row["payload"]))
+        p = self.p_solve(row["category"], row["difficulty"])
+        points = max(int(row["points"] or 0), 1)
+        age_h = max(0.0, (now - float(row["created_at"])) / 3600.0)
+        decay = max(0.35, 1.0 - age_h / 24.0)
+        attempts = int(row["attempts"] or 0)
+        cost = 1.0 + 0.5 * attempts
+        return (p * points * decay) / cost
+```
+
+The leasing maths is in `scheduler.py`; `engine/core.py` holds the `Task`, `Verdict` and `SubmitLedger` types it reads. `p_solve` above it blends a difficulty prior — 0.55 easy, 0.35 medium, 0.15 hard, 0.05 insane — with observed `outcomes` for that category and difficulty, using four pseudo-counts. Decay starts at 1.0 and loses 1/24 per hour, floored at 0.35. Each recorded attempt adds 0.5 to the denominator, so a task on its fifth attempt must be worth three times as much to rank where it did on its first.
+
+The claim is guarded: `UPDATE ... WHERE id=? AND state='queued'`, so two threads cannot lease the same row.
+
+`SubmitLedger` is the other half. It is created once per task in `Daemon._run_task` and passed into every attempt: `max_submits=5`, a `tried` set that refuses an exact repeat, and a trace record carrying the SHA-256 and length instead of the value. The verdict comes from `CTFdOracle.check()` (a POST to `/api/v1/challenges/attempt`) or `LocalFlagOracle.check()` (a salted SHA-256). `tools/flag_checker.py` only checks answer syntax; it never decides a verdict.
+
+## Two front ends
+
+Same tree, same rules, different owner of the loop.
+
+| | `run_auto.sh` | `start.sh` + `opencode` |
 |---|---|---|
-| Entry | `./start.sh "Name" <url>`, then `opencode` | `./run_auto.sh` |
-| Who decides | you, with a Lead agent planning and Worker agents executing | the daemon, with no human in the loop |
-| Model | two routes in `opencode.json` (`build` = Lead, `general` = Worker) | any OpenAI-compatible `/chat/completions` endpoint |
-| Execution | your host plus a Chrome profile on CDP `:9222` | one `ctf-kali:latest` container per task, tools only |
-| Queue | `state.json` + `challenges/_index.json` | SQLite `events/<slug>/state.sqlite3`, EV order, leases |
-| Submit | `tools/submit.py` after you approve | `submit_flag` tool → CTFd API, capped by a shared ledger |
-| Good at | hard, creative, browser-gated challenges | grinding many easy and medium challenges overnight |
-| Fails at | anything that needs a CAPTCHA you are not there for | anything that needs a real browser or a human hint |
+| Loop owner | `engine daemon` thread pool | Lead agent plans, Worker agent executes |
+| Queue | `events/<slug>/state.sqlite3` | `state.json` + `challenges/_index.json` |
+| Execution | one `ctf-kali` container per task | your host, plus Chrome on CDP `:9222` |
+| Submit | `submit_flag` tool, shared ledger | `tools/submit.py`, after you approve |
+| Good at | many easy and medium challenges overnight | browser-gated challenges, CAPTCHA, hints |
 
-## How the autonomous loop actually runs
+Entry is `./start.sh "Event Name" https://ctf.example`, then `opencode`; it needs a `state.json` the repository does not ship (see Known limits).
 
-`run_auto.sh` checks the Docker image, runs `engine doctor --ping`, then execs `engine daemon`. One process, a thread pool, a SQLite queue.
+`opencode.json` defines the two agents: `build` (Lead) has `bash` denied, `general` (Worker) runs the commands. 26 slash commands sit on top: `/triage`, `/resume`, `/solve`, `/validate`, `/submit`, `/writeup`, plus one per domain. The operator protocol has six phases, `TRIAGE` through `WRITEUP`, in `phases/PHASE_ARCHITECTURE.md`.
 
-1. **sync** — `GET /api/v1/challenges`, skip anything already `solved_by_me`, fetch each detail, download attachments into `events/<slug>/challenges/<task>/given/`, insert with `INSERT OR IGNORE`. A platform outage prints and is retried on the next poll; it does not kill the daemon.
-2. **lease** — rank queued rows by expected value and mark one `running` for 1800 s. `EV = p_solve × points × age_decay / (1 + 0.5 × attempts)`, where `p_solve` starts at 0.55 / 0.35 / 0.15 / 0.05 for easy / medium / hard / insane and is smoothed by observed outcomes per category and difficulty. Age decay is `1 − hours/24`, floored at 0.35.
-3. **sandbox** — `docker run --rm` on `ctf-kali:latest` with `--cap-drop ALL`, `no-new-privileges`, 2 CPUs, 2 GB, 256 PIDs, the task directory on `/work`, and `--network bridge` for tasks that came from CTFd, `none` otherwise.
-4. **solve** — one tool call per turn: `bash`, `read_file`, `write_file`, `list_files`, `http`, `note`, `catalog_search`, `submit_flag`, `finish`. Output is cut to 12k chars and the full text is written to `.engine/artifacts/`. Budget per attempt: 40 steps, 900 s, 200k tokens. Three turns with no tool call, or a call repeated four times over, end the attempt.
-5. **oracle** — `submit_flag` posts to `/api/v1/challenges/attempt`. `correct`, `already_solved` and `accepted` end the task. `incorrect` is final for that value; the ledger refuses a repeat. Any other status is recorded `unknown` or `error`, not treated as a rejection.
-6. **record** — accepted flag to `events/<slug>/flags/<task>.txt` (mode 0600). Every model call, tool result and verdict to `runs/<task>-<hash>/attempt-N/trace.jsonl`. Flag-shaped strings in tool output and verdicts are replaced with `[REDACTED-FLAG]`; submissions log a SHA-256 and a length.
-7. **repeat** — poll every 30 s, requeue expired leases, block a task after 3 attempts, continue until `--max-hours` or Ctrl-C. An exception in one task is printed, recorded, and does not stop the others.
+`tools/submit.py` is the sanctioned gate: Playwright over CDP, `--pace 10`, exit 0 solved, 1 rejected or unclear, 2 blocked by a challenge page, 3 over budget or a repeat of a value already refused.
 
-`--attempts N` runs up to N fresh trajectories for a task that did not solve, passing forward a one-line summary of the previous attempt, not the transcript. All attempts share one submit ledger, so retries cannot multiply the platform's submission budget.
+## Measured numbers
 
-## The interactive mode
-
-Same repo, different owner of the loop. `opencode.json` defines two agents. The Lead (`build`) has `bash` denied at the harness level, so it can read, plan and edit but cannot touch a target; the Worker (`general`) runs the commands. 26 slash commands sit on top: `/triage /recon /analyze /exploit /validate /solve /submit /writeup` plus per-domain ones.
-
-- `start.sh` checks dependencies, warms the MCP backends, stamps the event into `state.json`, launches a dedicated Chrome profile, then runs `mcp_doctor.py` and `bench.py`.
-- You log in and clear CAPTCHA by hand in that window. `session_check.py` exits 2 while the session is challenged; `captcha_gate.py` re-probes until it clears and never solves anything.
-- `tools/submit.py` is the sanctioned submit path: Playwright over CDP, `--pace 10`, 5 submissions per challenge, no resend of a rejected value, exit 0 / 1 / 2 / 3 for solved / rejected / blocked / budget exhausted.
-- `tools/autosolve.py` is the cheap offline sweep (flag regex, base64/hex loops, single-byte XOR, Caesar, zip carve). It never submits. Run it as `./run_ctf.sh quickwins`.
-- `state.json` is stamped by `start.sh` at bring-up; after that, writes go through `state_manager.py` (`flock`, atomic replace, `.bak`), and workers write artifacts, not state.
+| Measure | Value | Reproduce with |
+|---|---|---|
+| Test functions | 21, all passing | `grep -rho "def test_" tests \| wc -l` |
+| Offline challenges | 4 — `base64`, `caesar`, `strings`, `xor` | `ls -d eval/tasks/*/ \| wc -l` |
+| Platform adapters | 2 — CTFd, local | `ls engine/adapters/*.py \| grep -v __init__ \| wc -l` |
+| Tools in the solver loop | 9 | `grep -c 'if name == "' engine/tools.py` |
+| Operator CLIs | 35 | `find tools -name '*.py' \| wc -l` |
+| Skill cards | 51 — 19 core, 32 imported | `find skills -name SKILL.md \| wc -l` |
+| Slash commands | 26 | `python3 -c "import json;print(len(json.load(open('opencode.json'))['command']))"` |
 
 ## Quick start
 
-Offline, no key, no Docker, no network:
+The offline run above needs `python3` and nothing else:
 
 ```bash
 git clone https://github.com/HeyMeMukul/AI-CTF-MACHINE.git
 cd AI-CTF-MACHINE
-python3 -m engine selftest          # unit tests + 4-task mock eval, expect 4/4
-python3 -m engine daemon --platform local --tasks-dir eval/tasks \
-    --provider mock --sandbox local --workers 4 --once
+python3 -m engine selftest        # 21 tests, then 4/4 fixtures in about two seconds
 ```
 
-Live CTFd, autonomous:
+Against a live CTFd:
 
 ```bash
-./scripts/build_image.sh            # builds ctf-kali:latest
+./scripts/build_image.sh          # ctf-kali:latest; doctor fails until it exists
+
 export CTFD_URL="https://your-ctf.example"
-export CTFD_TOKEN="ctfd_..."        # profile -> Settings -> Access Tokens
+export CTFD_TOKEN="ctfd_..."      # CTFd: profile -> Settings -> Access Tokens
 export LLM_BASE_URL="https://api.openai.com/v1"
 export LLM_API_KEY="..."
 export LLM_MODEL="..."
-python3 -m engine doctor --ping
-./run_auto.sh                       # EVENT_SLUG=ctf, WORKERS=8, MAX_HOURS=12
+
+python3 -m engine doctor --ping   # provider, sandbox image, recipes, catalog
+./run_auto.sh                     # WORKERS=8 MAX_HOURS=12 EVENT_SLUG=ctf ATTEMPTS=1
 ```
 
-Watch it:
+`run_auto.sh` exits if the image is missing or the doctor check fails, then execs `engine daemon --platform ctfd --provider openai` with `WORKERS`, `MAX_HOURS`, `EVENT_SLUG` and `ATTEMPTS` mapped onto its flags.
+
+Watch a running event:
 
 ```bash
 python3 -m engine status --db events/ctf/state.sqlite3
 tail -f events/ctf/runs/*/attempt-1/trace.jsonl
 ```
 
-Interactive:
+`engine daemon --once` runs a single pass. `--attempts N` gives a failed task N fresh trajectories, passing forward one line per failed attempt rather than the transcript. `engine/README.md` covers config, knowledge tiers and the provider layer; `docs/AUTONOMOUS.md` is the runbook.
 
-```bash
-cp -r /path/to/AI-CTF-MACHINE ~/events/my-ctf && cd ~/events/my-ctf
-./start.sh "My CTF" https://ctf.example
-# log in and clear any CAPTCHA yourself in the Chrome window it opened
-python3 tools/session_check.py --url https://ctf.example    # want exit 0
-opencode                                                    # /resume, or /solve CHAL-001
-```
+## Known limits
 
-`start.sh` loads `state.json` at step 2 and this tree does not ship one, so the interactive bring-up exits there until you supply the file. Nothing creates it from scratch: `setup_ctf.sh --init` and `state_manager.py` both read it first. The autonomous path never touches it.
+- **It runs as root in the container.** `DockerEnv.start()` passes `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit 256`, `--memory 2g`, `--cpus 2` and a 256 MB `--tmpfs /tmp`; it passes no `--user`. Commands run as root, and anything `bash` writes under `/work` is root-owned on the host. The module docstring in `engine/envs.py` still says "non-root"; the flags are what run.
+- **No `state.json` ships.** No commit ever added one. `start.sh` opens it at step `[2]` before it can stamp the event, and `setup_ctf.sh --init` and `tools/state_manager.py` read before they write, so the interactive path stops there until you supply the file. The daemon never opens it.
+- **The browser pipeline is an untested scaffold.** `tools/browser_extract.py` labels itself `UNTESTED scaffold (M0)`, and its own log line separates "hitcon selectors live-tested" from "generic fallback untested". The layout it knows is the layout it was written against. `tools/submit.py` reads the verdict out of page text — `"ncorrect" in body` — under the same assumption.
+- **Redaction in the trace is one regex.** `FLAG_RE` covers `picoctf`, `htb`, `thm`, `flag` and `ctf` prefixes; a flag with any other prefix can still reach a trace line.
+- **Live tasks get egress.** Network is `bridge` for anything synced from CTFd, with no allowlist; `none` applies only to local tasks.
+- **No benchmark.** 4/4 on four fixtures that ship with their own mock scripts is a smoke test. `docs/SCORECARD.md` scores measured and live results at 0/10 until someone runs a real benchmark.
 
-## What it does not do
+## Licence
 
-- **No key, no solving.** `provider.kind=mock` replays scripted tool calls. A real run needs an OpenAI-compatible endpoint, a model id and `LLM_API_KEY`.
-- **No turnkey sandbox.** `ctf-kali:latest` is Ubuntu 22.04 plus python3, pwntools, gdb, binutils, netcat, z3, pycryptodome, gmpy2 and sympy. No nmap, no binwalk, no Ghidra, no browser. Add what you need to `Dockerfile.kali-ctf` and rebuild; `doctor` fails while the image is missing.
-- **The container is the boundary, and it is root inside.** There is no `--user`, so anything `bash` creates under `/work` is root-owned on the host. Capabilities are dropped and privilege escalation is blocked, but do not treat it as a UID split.
-- **Live tasks get egress.** Network is `bridge` for anything that came from CTFd and there is no allowlist. `none` applies only to local tasks.
-- **One oracle.** Acceptance is the platform's answer, or a salted SHA-256 for offline fixtures. `tools/flag_checker.py` is a syntax gate; a regex match proves nothing.
-- **Event-specific browser code.** `tools/browser_extract.py` says `UNTESTED scaffold` in its own docstring and carries HITCON 2026 selectors with a generic fallback. `submit.py` decides the verdict by looking for `ncorrect` in page text. Both assume a page layout they were written against.
-- **Two adapters only.** CTFd and local. HTB and rCTF are not implemented.
-- **Redaction is a regex.** `(picoctf|htb|thm|flag|ctf){...}` becomes `[REDACTED-FLAG]`; a flag with a different prefix can still reach a trace line.
-- **No benchmark.** The only numbers are 4/4 on mock tasks and 21 tests. `docs/SCORECARD.md` scores measured and live results at 0/10 until someone runs them.
+MIT — see [`LICENSE`](LICENSE).
 
-## Layout
-
-```text
-engine/            autonomous control plane, stdlib only
-  daemon.py        poll, lease, thread pool, record
-  scheduler.py     SQLite queue, EV ordering, leases, outcomes
-  envs.py          DockerEnv / LocalEnv
-  solver.py        tool loop, budget, loop guard, compaction
-  tools.py         typed tool gateway, submit ledger, oracle call
-  adapters/        ctfd.py, local.py
-  cli.py           selftest, eval, run, knowledge, doctor, daemon, init, status, ping
-skills/            19 core SKILL.md cards + 32 imported cards
-recipes/           4 fixture-tested + 32 source-verified technique cards
-knowledge/catalog/ 2,015 entries; search skips the 1,042 unmapped ones
-tools/             interactive-mode CLIs (submit, autosolve, triage, ctfusion, ...)
-config/            engine.json, ctf_policy.json, model_routes.json
-eval/              4 offline tasks with salted hashes and mock scripts
-docs/              AUTONOMOUS, LIVE_OPS, HARDENING, SCORECARD, FRAMEWORK_REVIEW
-```
-
-`events/`, `runs/`, `flags/`, `*.sqlite3`, `.env` and browser profiles are git-ignored. The template ships no event data. `docs/AUTONOMOUS.md` is the runbook; `engine/README.md` goes deeper on config, knowledge tiers and limits.
-
-## Tests
-
-```bash
-python3 -m unittest discover -s tests -v    # 21 tests, incl. a fake CTFd and a daemon->flag run
-python3 -m engine selftest                  # same suite + 4/4 mock eval
-python3 tools/skill_lint.py                 # 19 skills, 0 failures
-python3 tools/framework_lint.py             # exits 1 today: state.json is required and absent
-```
-
-## License
-
-MIT. There is no `LICENSE` file in the repository yet; add one before you rely on it.
+Built by Mukul Joshi — [cyb3rfy.me](https://cyb3rfy.me)
