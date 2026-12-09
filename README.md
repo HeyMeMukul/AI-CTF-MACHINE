@@ -2,9 +2,13 @@
 
 > A jeopardy CTF run as a job queue. Leased challenges, a container per attempt, a submit ledger, and an oracle that decides instead of the model. MIT licensed.
 
-[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![python](https://img.shields.io/badge/python-3.10%2B-blue)](engine/) [![docker](https://img.shields.io/badge/sandbox-docker-blue)](scripts/build_image.sh)
 
 The failure modes I designed against are operational, not intellectual — resubmitting a value the platform already rejected, printing a flag into a transcript, burning an hour on one challenge while cheaper points decayed in the ranking. Most of the repository is therefore bookkeeping. The prompts are four markdown files; the queue, the ledger and the oracle are Python with tests.
+
+## Contents
+
+- [The loop](#the-loop) · [Lease value](#what-a-lease-is-worth) · [Two front ends](#two-front-ends) · [Measured](#measured-numbers) · [Quick start](#quick-start) · [Limits](#known-limits) — 60-second version: **`python3 -m engine selftest` runs 21 tests + 4/4 offline fixtures with no key, no Docker, no network.**
 
 **Measured:** 21 test functions pass, and four offline fixtures solve 4/4 with the mock provider — no key, no Docker, no network.
 
